@@ -1,0 +1,396 @@
+# Washer vibration sensor
+# Seeed Studio XIAO ESP32-C6 + Adafruit LSM303DLHC (accelerometer part only)
+#
+# ESPHome has no native LSM303 component, so this talks to the accelerometer
+# directly over I2C with the generic `i2c_device` component and lambdas.
+# It also works unchanged with the newer LSM303AGR board (same accel address and
+# registers).
+#
+# What it does:
+#   * samples the accelerometer about 50x per second
+#   * removes gravity with a slow moving average, so mounting angle doesn't matter
+#   * every second computes the RMS and the peak of the remaining "shake", in mg
+#   * runs an on/off state machine with two thresholds (hysteresis) and two
+#     timers, all tunable from Home Assistant, so a quiet drain or soak phase
+#     mid-cycle does not count as "off"
+#
+# Detection lives on the ESP, so it keeps working even if HA restarts.
+
+substitutions:
+  name: washer-sensor
+  friendly_name: Washer
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: -100   # after I2C bus is up
+    then:
+      - script.execute: accel_init
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret washer_api_key
+
+ota:
+  - platform: esphome
+    password: !secret washer_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Washer Sensor Fallback"
+
+captive_portal:
+
+# XIAO ESP32-C6: D4 = GPIO22 (SDA), D5 = GPIO23 (SCL)
+i2c:
+  sda: GPIO22
+  scl: GPIO23
+  frequency: 400kHz
+  scan: true
+
+i2c_device:
+  id: accel
+  address: 0x19   # LSM303 accelerometer (magnetometer is 0x1E, unused)
+
+# ---------------------------------------------------------------------------
+# Internal state
+# ---------------------------------------------------------------------------
+globals:
+  - { id: accel_ok,   type: bool,   initial_value: 'false' }
+  - { id: base_init,  type: bool,   initial_value: 'false' }
+  - { id: gx,         type: float,  initial_value: '0' }   # gravity estimate, mg
+  - { id: gy,         type: float,  initial_value: '0' }
+  - { id: gz,         type: float,  initial_value: '0' }
+  # 1 s window
+  - { id: win_sum_sq, type: double, initial_value: '0' }
+  - { id: win_n,      type: int,    initial_value: '0' }
+  - { id: win_peak,   type: float,  initial_value: '0' }
+  # report period (1 s in live mode, otherwise 10 s)
+  - { id: rep_sum_sq, type: double, initial_value: '0' }
+  - { id: rep_n,      type: int,    initial_value: '0' }
+  - { id: rep_peak,   type: float,  initial_value: '0' }
+  - { id: rep_secs,   type: int,    initial_value: '0' }
+  # state machine
+  - { id: is_running, type: bool,   initial_value: 'false' }
+  - { id: start_score, type: float, initial_value: '0' }
+  - { id: quiet_secs, type: int,    initial_value: '0' }
+  - { id: run_secs,   type: int,    initial_value: '0' }
+  # calibration stats (since last reset)
+  - { id: cal_max,    type: float,  initial_value: '0' }
+  - { id: cal_sum,    type: double, initial_value: '0' }
+  - { id: cal_n,      type: int,    initial_value: '0' }
+  - { id: read_errs,  type: int,    initial_value: '0' }
+
+script:
+  - id: accel_init
+    then:
+      - lambda: |-
+          // CTRL_REG1_A (0x20) = 0x57: 100 Hz, normal mode, X/Y/Z on
+          // CTRL_REG4_A (0x23) = 0x08: +/-2 g, high resolution (1 mg/LSB)
+          bool ok = id(accel).write_byte(0x20, 0x57) && id(accel).write_byte(0x23, 0x08);
+          id(accel_ok) = ok;
+          id(base_init) = false;
+          if (ok) ESP_LOGI("washer", "LSM303 accelerometer initialised");
+          else    ESP_LOGE("washer", "LSM303 accelerometer not responding at 0x19, check wiring");
+
+interval:
+  # --- Fast sampling -------------------------------------------------------
+  - interval: 20ms
+    then:
+      - lambda: |-
+          if (!id(accel_ok)) return;
+          uint8_t b[6];
+          // 0x28 = OUT_X_L_A; bit 7 set = auto-increment across the 6 bytes
+          if (!id(accel).read_bytes(0x28 | 0x80, b, 6)) {
+            if (++id(read_errs) > 50) { id(accel_ok) = false; id(read_errs) = 0; }
+            return;
+          }
+          id(read_errs) = 0;
+          // 12-bit left-justified, 1 mg/LSB at +/-2 g HR
+          float x = (int16_t)(b[0] | (b[1] << 8)) / 16.0f;
+          float y = (int16_t)(b[2] | (b[3] << 8)) / 16.0f;
+          float z = (int16_t)(b[4] | (b[5] << 8)) / 16.0f;
+          if (!id(base_init)) {
+            id(gx) = x; id(gy) = y; id(gz) = z; id(base_init) = true; return;
+          }
+          // Slow moving average tracks gravity (~4 s time constant), well
+          // below drum tumble speed, so tumbling still counts as motion.
+          const float a = 0.005f;
+          id(gx) += a * (x - id(gx));
+          id(gy) += a * (y - id(gy));
+          id(gz) += a * (z - id(gz));
+          float dx = x - id(gx), dy = y - id(gy), dz = z - id(gz);
+          float d2 = dx*dx + dy*dy + dz*dz;
+          id(win_sum_sq) += d2;
+          id(win_n)++;
+          float d = sqrtf(d2);
+          if (d > id(win_peak)) id(win_peak) = d;
+
+  # --- Once per second: window stats + on/off state machine ----------------
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (!id(accel_ok)) { id(accel_init).execute(); return; }
+          if (id(win_n) == 0) return;
+
+          float rms  = sqrtf(id(win_sum_sq) / id(win_n));
+          float peak = id(win_peak);
+          id(rep_sum_sq) += id(win_sum_sq);
+          id(rep_n)      += id(win_n);
+          if (peak > id(rep_peak)) id(rep_peak) = peak;
+          id(win_sum_sq) = 0; id(win_n) = 0; id(win_peak) = 0;
+
+          // calibration stats
+          if (rms > id(cal_max)) id(cal_max) = rms;
+          id(cal_sum) += rms; id(cal_n)++;
+
+          // ---- state machine ----
+          const float start_t   = id(start_threshold).state;
+          const float stop_t    = id(stop_threshold).state;
+          const float start_req = id(start_delay).state;          // seconds
+          const int   stop_req  = (int)(id(stop_delay).state * 60); // minutes -> s
+          const bool  vib       = rms >= start_t;
+
+          if (!id(is_running)) {
+            // Leaky counter: +1 per vibrating second, -0.5 per truly quiet second.
+            // Washers agitate in bursts, so this tolerates pauses while starting.
+            if (vib) id(start_score) += 1.0f;
+            else if (rms < stop_t) id(start_score) = std::max(0.0f, id(start_score) - 0.5f);
+            if (id(start_score) >= start_req) {
+              id(is_running) = true; id(start_score) = 0; id(quiet_secs) = 0; id(run_secs) = 0;
+              ESP_LOGI("washer", "Washer started");
+            }
+          } else {
+            id(run_secs)++;
+            // Only a full stop-delay of continuous quiet ends the cycle.
+            if (rms < stop_t) id(quiet_secs)++; else id(quiet_secs) = 0;
+            if (id(quiet_secs) >= stop_req) {
+              id(is_running) = false; id(quiet_secs) = 0; id(start_score) = 0;
+              ESP_LOGI("washer", "Washer stopped");
+            }
+          }
+
+          id(vibrating).publish_state(vib);
+          id(running).publish_state(id(is_running));
+
+          std::string st;
+          if (id(is_running)) st = id(quiet_secs) > 0 ? "Running (quiet)" : "Running";
+          else                st = id(start_score) > 0 ? "Detecting" : "Idle";
+          if (id(state_text).state != st) id(state_text).publish_state(st);
+
+          // ---- reporting to HA ----
+          id(rep_secs)++;
+          const int every = id(live_mode).state ? 1 : 10;
+          if (id(rep_secs) >= every) {
+            id(vib_rms).publish_state(sqrtf(id(rep_sum_sq) / std::max(1, id(rep_n))));
+            id(vib_peak).publish_state(id(rep_peak));
+            id(quiet_time).publish_state(id(quiet_secs));
+            id(start_progress).publish_state(
+                start_req > 0 ? std::min(100.0f, 100.0f * id(start_score) / start_req) : 0);
+            id(quiet_progress).publish_state(
+                stop_req > 0 ? std::min(100.0f, 100.0f * id(quiet_secs) / stop_req) : 0);
+            id(cycle_time).publish_state(id(is_running) ? id(run_secs) / 60.0f : 0);
+            id(cal_max_s).publish_state(id(cal_max));
+            id(cal_avg_s).publish_state(id(cal_n) ? id(cal_sum) / id(cal_n) : 0);
+            id(grav_x).publish_state(id(gx));
+            id(grav_y).publish_state(id(gy));
+            id(grav_z).publish_state(id(gz));
+            id(rep_sum_sq) = 0; id(rep_n) = 0; id(rep_peak) = 0; id(rep_secs) = 0;
+          }
+
+# ---------------------------------------------------------------------------
+# Tunables (show up in HA as number entities, remembered across reboots)
+# ---------------------------------------------------------------------------
+number:
+  - platform: template
+    id: start_threshold
+    name: "Start threshold"
+    icon: mdi:arrow-up-bold
+    unit_of_measurement: mg      # same unit as RMS, so it plots on the same graph
+    min_value: 1
+    max_value: 1000
+    step: 1
+    initial_value: 40            # GUESS - tune with the dashboard
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: stop_threshold
+    name: "Stop threshold"
+    icon: mdi:arrow-down-bold
+    unit_of_measurement: mg
+    min_value: 1
+    max_value: 1000
+    step: 1
+    initial_value: 15            # GUESS - must sit above the idle noise floor
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: start_delay
+    name: "Start delay"
+    icon: mdi:timer-play-outline
+    unit_of_measurement: s
+    min_value: 0
+    max_value: 600
+    step: 5
+    initial_value: 30
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: stop_delay
+    name: "Stop delay"
+    icon: mdi:timer-stop-outline
+    unit_of_measurement: min
+    min_value: 0.5
+    max_value: 30
+    step: 0.5
+    initial_value: 5             # longest quiet gap mid-cycle + margin
+    optimistic: true
+    restore_value: true
+    mode: box
+
+switch:
+  - platform: template
+    id: live_mode
+    name: "Live tuning mode"
+    icon: mdi:chart-bell-curve
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF   # off = report every 10 s, on = every 1 s
+
+button:
+  - platform: template
+    name: "Reset calibration stats"
+    icon: mdi:restart
+    on_press:
+      - lambda: |-
+          id(cal_max) = 0; id(cal_sum) = 0; id(cal_n) = 0;
+  - platform: template
+    name: "Force idle"
+    icon: mdi:stop-circle-outline
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(is_running) = false; id(quiet_secs) = 0; id(start_score) = 0;
+  - platform: restart
+    name: "Restart"
+
+# ---------------------------------------------------------------------------
+# Outputs to HA
+# ---------------------------------------------------------------------------
+binary_sensor:
+  - platform: template
+    id: running
+    name: "Running"
+    device_class: running
+  - platform: template
+    id: vibrating
+    name: "Vibrating"
+    device_class: vibration
+
+text_sensor:
+  - platform: template
+    id: state_text
+    name: "State"
+    icon: mdi:washing-machine
+    update_interval: never
+
+sensor:
+  - platform: template
+    id: vib_rms
+    name: "Vibration RMS"
+    unit_of_measurement: mg
+    icon: mdi:vibrate
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    id: vib_peak
+    name: "Vibration peak"
+    unit_of_measurement: mg
+    icon: mdi:vibrate
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: quiet_time
+    name: "Quiet time"
+    unit_of_measurement: s
+    icon: mdi:timer-sand
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: start_progress
+    name: "Start progress"
+    unit_of_measurement: "%"
+    icon: mdi:progress-clock
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: quiet_progress
+    name: "Stop progress"
+    unit_of_measurement: "%"
+    icon: mdi:progress-clock
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: cycle_time
+    name: "Cycle time"
+    unit_of_measurement: min
+    icon: mdi:clock-outline
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: cal_max_s
+    name: "Calibration max RMS"
+    unit_of_measurement: mg
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    id: cal_avg_s
+    name: "Calibration avg RMS"
+    unit_of_measurement: mg
+    accuracy_decimals: 1
+    update_interval: never
+  # Gravity vector: handy to confirm the sensor is alive and to spot it
+  # shifting on its mount. Roughly 1000 mg on whichever axis points down.
+  - platform: template
+    id: grav_x
+    name: "Gravity X"
+    unit_of_measurement: mg
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: grav_y
+    name: "Gravity Y"
+    unit_of_measurement: mg
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: grav_z
+    name: "Gravity Z"
+    unit_of_measurement: mg
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
