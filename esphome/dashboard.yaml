@@ -1,0 +1,160 @@
+# Home Assistant dashboard: Washer vibration tuning
+#
+# How to add: Settings > Dashboards > Add dashboard > "New dashboard from scratch",
+# open it, pencil icon > three dots > Raw configuration editor, paste this whole file.
+#
+# Entity IDs assume the ESPHome device is named with friendly_name "Washer".
+# If yours differ, find/replace "washer_" below.
+# Only built-in cards are used, nothing from HACS.
+
+title: Washer
+views:
+  - title: Washer tuning
+    path: washer
+    icon: mdi:washing-machine
+    type: masonry
+    cards:
+      # ---------------------------------------------------------------- status
+      - type: grid
+        columns: 2
+        square: false
+        cards:
+          - type: tile
+            entity: sensor.washer_state
+            name: State
+          - type: tile
+            entity: binary_sensor.washer_running
+            name: Running
+          - type: tile
+            entity: binary_sensor.washer_vibrating
+            name: Above start threshold
+          - type: tile
+            entity: sensor.washer_cycle_time
+            name: Cycle time
+
+      # ------------------------------------------------------------ live graph
+      # Thresholds share the "mg" unit with RMS, so they draw as flat lines on
+      # the same axis. Turn on Live tuning mode for 1 s updates.
+      - type: history-graph
+        title: Live vibration (last 15 min)
+        hours_to_show: 0.25
+        entities:
+          - entity: sensor.washer_vibration_rms
+            name: RMS
+          - entity: number.washer_start_threshold
+            name: Start threshold
+          - entity: number.washer_stop_threshold
+            name: Stop threshold
+
+      - type: history-graph
+        title: Peaks (last 15 min)
+        hours_to_show: 0.25
+        entities:
+          - entity: sensor.washer_vibration_peak
+            name: Peak
+
+      # ------------------------------------------------------------- tuning
+      - type: entities
+        title: Tuning
+        state_color: true
+        entities:
+          - entity: switch.washer_live_tuning_mode
+            name: Live tuning mode (1 s updates)
+          - type: divider
+          - entity: number.washer_start_threshold
+            name: Start threshold (mg)
+          - entity: number.washer_stop_threshold
+            name: Stop threshold (mg)
+          - entity: number.washer_start_delay
+            name: Start delay (s of vibration)
+          - entity: number.washer_stop_delay
+            name: Stop delay (min of continuous quiet)
+          - type: divider
+          - entity: sensor.washer_vibration_rms
+            name: RMS now
+          - entity: sensor.washer_quiet_time
+            name: Quiet for
+
+      - type: horizontal-stack
+        cards:
+          - type: gauge
+            entity: sensor.washer_start_progress
+            name: Start progress
+            min: 0
+            max: 100
+          - type: gauge
+            entity: sensor.washer_stop_progress
+            name: Stop progress
+            min: 0
+            max: 100
+            severity:
+              green: 0
+              yellow: 50
+              red: 85
+
+      # -------------------------------------------------------- calibration
+      - type: entities
+        title: Calibration
+        entities:
+          - entity: sensor.washer_calibration_max_rms
+            name: Max RMS since reset
+          - entity: sensor.washer_calibration_avg_rms
+            name: Avg RMS since reset
+          - entity: button.washer_reset_calibration_stats
+            name: Reset stats
+
+      - type: markdown
+        title: Suggested thresholds
+        content: |
+          {% set mx = states('sensor.washer_calibration_max_rms') | float(0) %}
+          {% set avg = states('sensor.washer_calibration_avg_rms') | float(0) %}
+          {% if mx > 0 %}
+          Since the last reset: **avg {{ avg | round(1) }} mg**, **max {{ mx | round(1) }} mg**.
+
+          *If the washer was idle for that period*, try
+          **stop ≈ {{ (mx * 1.5) | round(0) }} mg** and
+          **start ≈ {{ (mx * 3) | round(0) }} mg**.
+
+          *If it covered a whole wash*, look at the 3 h graph and set start
+          below the agitation level and stop above the idle floor.
+          {% else %}
+          No data yet. Press **Reset stats**, leave the washer idle for 10 min,
+          then come back.
+          {% endif %}
+
+          Current: start {{ states('number.washer_start_threshold') }} mg,
+          stop {{ states('number.washer_stop_threshold') }} mg,
+          stop delay {{ states('number.washer_stop_delay') }} min.
+
+      # ------------------------------------------------------ whole cycle
+      - type: history-graph
+        title: Whole cycle (last 3 h)
+        hours_to_show: 3
+        entities:
+          - entity: sensor.washer_vibration_rms
+            name: RMS
+          - entity: number.washer_start_threshold
+            name: Start
+          - entity: number.washer_stop_threshold
+            name: Stop
+          - entity: binary_sensor.washer_running
+            name: Running
+          - entity: sensor.washer_state
+            name: State
+
+      - type: history-graph
+        title: Quiet gaps during cycle (last 3 h)
+        hours_to_show: 3
+        entities:
+          - entity: sensor.washer_quiet_time
+            name: Quiet time
+
+      # -------------------------------------------------------- diagnostics
+      - type: entities
+        title: Diagnostics
+        entities:
+          - entity: sensor.washer_gravity_x
+          - entity: sensor.washer_gravity_y
+          - entity: sensor.washer_gravity_z
+          - entity: sensor.washer_wifi_signal
+          - entity: sensor.washer_uptime
