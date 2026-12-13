@@ -10,15 +10,16 @@ phases mid-cycle (fill, soak, drain before spin).
 
 ## Hardware
 
-* Seeed Studio XIAO ESP32-C6
+* Waveshare ESP32-S3-Zero (the config's default)
 * Adafruit LSM303DLHC breakout (only the accelerometer is used)
+* A Seeed XIAO ESP32-C6 also works; see [Other boards](#other-boards)
 
 ### ESPHome support (checked Dec 2026)
 
-* **ESP32-C6:** fully supported (ESP-IDF framework). The config targets
-  `esp32-c6-devkitc-1` with `variant: esp32c6`, which is what the Device Builder
-  uses for the XIAO C6 too. Validated with ESPHome 2026.11.3 (`esphome config`
-  passes). Not yet compiled or flashed on real hardware.
+* **ESP32-S3:** fully supported. The config targets `esp32-s3-devkitc-1`
+  (ESP-IDF), which is the right board for the S3-Zero. Flashed and running on a
+  S3-Zero with ESPHome 2026.11.1; the I2C scan finds the LSM303.
+* **ESP32-C6:** also fully supported (ESP-IDF framework).
 * **LSM303DLHC:** ESPHome has **no native component** for it. The config drives
   the accelerometer directly with the generic `i2c_device` component and two short
   lambdas (init registers, then read X/Y/Z). No external component needed.
@@ -30,12 +31,12 @@ phases mid-cycle (fill, soak, drain before spin).
 
 ## Wiring
 
-| LSM303DLHC breakout | XIAO ESP32-C6 |
+| LSM303DLHC breakout | ESP32-S3-Zero |
 |---|---|
 | VIN | 3V3 |
 | GND | GND |
-| SDA | D4 (GPIO22) |
-| SCL | D5 (GPIO23) |
+| SDA | GPIO8 |
+| SCL | GPIO9 |
 
 Leave the other pins (3Vo, LRDY, LIN1, LIN2) unconnected. The Adafruit board has its
 own I2C pull-ups. On boot the log should show the I2C scan finding `0x19` (accel) and
@@ -48,6 +49,47 @@ own I2C pull-ups. On boot the log should show the I2C scan finding `0x19` (accel
   box damps the vibration you're trying to measure.
 * Orientation doesn't matter, because the firmware subtracts gravity.
 * Keep the ESP clear of water and power it from a USB supply.
+
+### S3-Zero WiFi: "Auth Expired"
+
+The S3-Zero's chip antenna is poorly matched, so at full transmit power it sees
+the router at a strong signal but every connect fails with `reason='Auth Expired'`.
+The config sets `wifi: output_power: 8.5dB`, which is the usual fix. If it still
+won't connect:
+
+* try `output_power: 11dB` or `5dB`;
+* add `power_save_mode: none` under `wifi:`;
+* check the router isn't WPA3-only, and that 2.4 GHz is on (the ESP can't use 5 GHz);
+* last resort: the antenna mod in
+  [Elektor's write-up](https://www.elektormagazine.com/news/esp32-s3-zero-antenna-mod).
+
+The `rst:0x15 (USB_UART_CHIP_RESET)` lines in the log are just the board resetting
+when the USB serial monitor connects or disconnects. They aren't crashes.
+
+### Other boards
+
+**Seeed XIAO ESP32-C6:** replace the `esp32:` and `i2c:` blocks with the ones
+below. The `output_power` line under `wifi:` can come out, because the XIAO's
+antenna doesn't need it.
+
+```yaml
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+# XIAO ESP32-C6: D4 = GPIO22 (SDA), D5 = GPIO23 (SCL)
+i2c:
+  sda: GPIO22
+  scl: GPIO23
+  frequency: 400kHz
+  scan: true
+```
+
+On any other ESP32 board, change the board block and point `sda`/`scl` at its
+I2C pins. Nothing else in the config is board specific.
 
 ## How detection works
 
