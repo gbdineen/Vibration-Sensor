@@ -1,0 +1,96 @@
+# Home Assistant package: running log of wash and dry sessions
+#
+# The washer sensor (ESPHome) reports estimated start and end times of each
+# wash and each dry. Whenever an "ended" time changes, this adds a row (start,
+# end, minutes) to a list kept in a sensor attribute. Trigger-based template
+# sensors restore their attributes after a restart, so the log survives HA
+# restarts and updates. Newest first, last 50 kept per machine.
+#
+# Install (once):
+#   1. In configuration.yaml, make sure this is present (add it if not):
+#
+#        homeassistant:
+#          packages: !include_dir_named packages
+#
+#      (If you already have a "homeassistant:" section, add only the
+#      "packages:" line under it.)
+#   2. Save this file as  config/packages/laundry_log.yaml
+#   3. Developer tools > YAML > Check configuration, then Restart.
+#
+# Entity IDs assume the ESPHome device's friendly name is "Washer".
+
+input_button:
+  laundry_log_clear:
+    name: Clear laundry log
+    icon: mdi:delete-sweep
+
+template:
+  # ------------------------------------------------------------- washes
+  - triggers:
+      - trigger: state
+        entity_id: sensor.washer_wash_ended
+        id: add
+      - trigger: state
+        entity_id: input_button.laundry_log_clear
+        id: clear
+    sensor:
+      - name: Washer sessions
+        unique_id: laundry_log_washer_sessions
+        icon: mdi:washing-machine
+        # state = number of sessions in the log
+        state: >
+          {% set rows = this.attributes.get('sessions', []) %}
+          {% set e = trigger.to_state.state %}
+          {% if trigger.id == 'clear' %}0
+          {% elif e in ['unknown', 'unavailable', ''] or (rows and rows[0].end == e) %}{{ rows | count }}
+          {% else %}{{ [rows | count + 1, 50] | min }}{% endif %}
+        attributes:
+          # The ESP re-sends its last times when it or HA restarts; those
+          # repeats are ignored, so each session is logged once.
+          sessions: >
+            {% set rows = this.attributes.get('sessions', []) %}
+            {% set e = trigger.to_state.state %}
+            {% if trigger.id == 'clear' %}[]
+            {% elif e in ['unknown', 'unavailable', ''] or (rows and rows[0].end == e) %}{{ rows }}
+            {% else %}
+            {% set s = states('sensor.washer_wash_started') %}
+            {% set ok = as_timestamp(s, 0) > 0 and as_timestamp(s, 0) < as_timestamp(e, 0) %}
+            {% set row = {'start': s if ok else none, 'end': e,
+                          'min': ((as_timestamp(e, 0) - as_timestamp(s, 0)) / 60) | round(0) | int if ok else none} %}
+            {{ ([row] + rows)[:50] }}
+            {% endif %}
+
+  # ---------------------------------------------------------------- dries
+  - triggers:
+      - trigger: state
+        entity_id: sensor.washer_dry_ended
+        id: add
+      - trigger: state
+        entity_id: input_button.laundry_log_clear
+        id: clear
+    sensor:
+      - name: Dryer sessions
+        unique_id: laundry_log_dryer_sessions
+        icon: mdi:tumble-dryer
+        # state = number of sessions in the log
+        state: >
+          {% set rows = this.attributes.get('sessions', []) %}
+          {% set e = trigger.to_state.state %}
+          {% if trigger.id == 'clear' %}0
+          {% elif e in ['unknown', 'unavailable', ''] or (rows and rows[0].end == e) %}{{ rows | count }}
+          {% else %}{{ [rows | count + 1, 50] | min }}{% endif %}
+        attributes:
+          # The ESP re-sends its last times when it or HA restarts; those
+          # repeats are ignored, so each session is logged once.
+          sessions: >
+            {% set rows = this.attributes.get('sessions', []) %}
+            {% set e = trigger.to_state.state %}
+            {% if trigger.id == 'clear' %}[]
+            {% elif e in ['unknown', 'unavailable', ''] or (rows and rows[0].end == e) %}{{ rows }}
+            {% else %}
+            {% set s = states('sensor.washer_dry_started') %}
+            {% set ok = as_timestamp(s, 0) > 0 and as_timestamp(s, 0) < as_timestamp(e, 0) %}
+            {% set row = {'start': s if ok else none, 'end': e,
+                          'min': ((as_timestamp(e, 0) - as_timestamp(s, 0)) / 60) | round(0) | int if ok else none} %}
+            {{ ([row] + rows)[:50] }}
+            {% endif %}

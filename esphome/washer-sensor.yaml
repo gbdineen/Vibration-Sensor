@@ -15,7 +15,26 @@
 #     timers, all tunable from Home Assistant, so a quiet drain or soak phase
 #     mid-cycle does not count as "off"
 #
+#   * tells the washer and the dryer apart (they touch, so this one sensor
+#     feels both) and reports start/end times of each wash and each dry, so
+#     HA can keep a running log (see laundry-log.yaml)
+#
 # Detection lives on the ESP, so it keeps working even if HA restarts.
+#
+# Washer vs dryer, first pass (one sensor, on the washer):
+#   * The washer is jagged: early wash bursts reach ~20-24 mg RMS and spin goes
+#     far higher. Dryer bleed-through is a steady 10-14 mg band, rarely >15.
+#     So seconds at or above "Washer level" (default 18 mg) are washer evidence.
+#   * Wash cycle: on after enough washer evidence; off once there has been no
+#     washer evidence for "Washer timeout" (the dryer may be humming on), or
+#     everything has been quiet for the stop delay. The end time is back-dated
+#     to the last washer-like second (the end of the final spin).
+#   * Dry cycle: steady vibration above the start threshold but below washer
+#     level, while no wash is running, for "Dryer confirm time". The start is
+#     back-dated to when that vibration began (or the wash ended, if they ran
+#     back to back). Off after the stop delay of quiet.
+#   * While both machines run at once, a single sensor can't see the dryer;
+#     the dryer's own sensor will fix that later.
 
 substitutions:
   name: washer-sensor
@@ -42,6 +61,11 @@ logger:
 api:
   encryption:
     key: !secret washer_api_key
+
+# Real clock (from HA) so session start/end times can be reported
+time:
+  - platform: homeassistant
+    id: ha_time
 
 ota:
   - platform: esphome
@@ -98,6 +122,19 @@ globals:
   - { id: cal_sum,    type: double, initial_value: '0' }
   - { id: cal_n,      type: int,    initial_value: '0' }
   - { id: read_errs,  type: int,    initial_value: '0' }
+  # washer / dryer classification. Times are "ticks" = seconds since boot.
+  - { id: tick,       type: int,    initial_value: '0' }
+  - { id: quiet_run,  type: int,    initial_value: '1000000' }  # consecutive s below stop threshold
+  - { id: act_start,  type: int,    initial_value: '0' }  # when the current stretch of vibration began
+  - { id: w_on,       type: bool,   initial_value: 'false' }
+  - { id: w_score,    type: float,  initial_value: '0' }
+  - { id: w_start,    type: int,    initial_value: '0' }
+  - { id: w_last_ev,  type: int,    initial_value: '0' }
+  - { id: w_end,      type: int,    initial_value: '-1000000' }
+  - { id: d_on,       type: bool,   initial_value: 'false' }
+  - { id: d_score,    type: float,  initial_value: '0' }
+  - { id: d_start,    type: int,    initial_value: '0' }
+  - { id: d_confirm,  type: int,    initial_value: '0' }
 
 script:
   - id: accel_init
@@ -188,6 +225,91 @@ interval:
             }
           }
 
+          // ---- washer / dryer classification ----
+          const int now_t = ++id(tick);
+          // Converts a tick to an ISO timestamp for HA ("" if the clock isn't synced yet)
+          auto iso = [&](int t) -> std::string {
+            auto now = id(ha_time).now();
+            if (!now.is_valid()) return "";
+            time_t e = now.timestamp - (now_t - t);
+            return ESPTime::from_epoch_utc(e).strftime("%Y-%m-%dT%H:%M:%S+00:00");
+          };
+          auto stamp = [&](text_sensor::TextSensor *ts, int t) {
+            std::string v = iso(t);
+            if (!v.empty()) ts->publish_state(v);
+          };
+
+          // A stretch of vibration starts when it returns after >= 30 s of quiet
+          if (rms < stop_t) id(quiet_run)++;
+          else { if (id(quiet_run) >= 30) id(act_start) = now_t; id(quiet_run) = 0; }
+
+          // Rolling 1-minute stats of the per-second RMS. Swing and 1-min max
+          // are published to help refine the washer/dryer split (the dryer
+          // should show a low swing).
+          const float w_lvl = id(washer_level).state;
+          static float ring[60]; static int ri = 0, rn = 0;
+          ring[ri] = rms; ri = (ri + 1) % 60; if (rn < 60) rn++;
+          float r_mean = 0, r_max = 0, r_var = 0; int w_cnt = 0;
+          for (int i = 0; i < rn; i++) {
+            r_mean += ring[i]; r_max = std::max(r_max, ring[i]);
+            if (ring[i] >= w_lvl) w_cnt++;
+          }
+          r_mean /= rn;
+          for (int i = 0; i < rn; i++) r_var += (ring[i] - r_mean) * (ring[i] - r_mean);
+
+          const bool w_ev = rms >= w_lvl;
+          const int  w_timeout = (int)(id(washer_timeout).state * 60);
+
+          // Wash: leaky count of washer-like seconds. A rare dryer spike decays away.
+          if (!id(w_on)) {
+            id(w_score) = w_ev ? id(w_score) + 1.0f : std::max(0.0f, id(w_score) - 0.1f);
+            if (id(w_score) >= id(washer_start_secs).state) {
+              id(w_on) = true; id(w_score) = 0; id(w_last_ev) = now_t;
+              if (id(d_on) && now_t - id(d_confirm) < 20 * 60) {
+                // A "dry" that turned jagged soon after it began was really the
+                // start of a wash (fill/soak before agitation). Take it back.
+                id(d_on) = false; id(d_score) = 0;
+                id(w_start) = id(d_start);
+                ESP_LOGI("washer", "Dry cycle retracted, it was a wash");
+              } else {
+                id(w_start) = id(d_on) ? now_t - 60 : id(act_start);
+              }
+              stamp(id(wash_started), id(w_start));
+              ESP_LOGI("washer", "Wash cycle started");
+            }
+          } else {
+            // Needs 3+ washer-like seconds in the last minute, so a lone dryer
+            // spike doesn't keep the wash alive.
+            if (w_ev && w_cnt >= 3) id(w_last_ev) = now_t;
+            if (now_t - id(w_last_ev) >= w_timeout || id(quiet_run) >= stop_req) {
+              id(w_on) = false; id(w_score) = 0; id(w_end) = id(w_last_ev);
+              stamp(id(wash_ended), id(w_end));
+              ESP_LOGI("washer", "Wash cycle ended");
+            }
+          }
+
+          // Dry: steady vibration between the start threshold and washer level,
+          // with no wash running, for the dryer confirm time.
+          if (!id(d_on)) {
+            if (id(w_on))                id(d_score) = 0;
+            else if (w_ev)               id(d_score) = std::max(0.0f, id(d_score) - 60.0f);
+            else if (rms >= start_t)     id(d_score) += 1.0f;
+            else if (rms < stop_t)       id(d_score) = std::max(0.0f, id(d_score) - 0.5f);
+            if (id(d_score) >= id(dryer_confirm).state * 60) {
+              id(d_on) = true; id(d_score) = 0; id(d_confirm) = now_t;
+              id(d_start) = std::max(id(act_start), id(w_end) + 1);
+              stamp(id(dry_started), id(d_start));
+              ESP_LOGI("washer", "Dry cycle started");
+            }
+          } else if (id(quiet_run) >= stop_req) {
+            id(d_on) = false; id(d_score) = 0;
+            stamp(id(dry_ended), now_t - id(quiet_run));
+            ESP_LOGI("washer", "Dry cycle ended");
+          }
+
+          id(wash_cycle).publish_state(id(w_on));
+          id(dry_cycle).publish_state(id(d_on));
+
           id(vibrating).publish_state(vib);
           id(running).publish_state(id(is_running));
 
@@ -208,6 +330,8 @@ interval:
             id(quiet_progress).publish_state(
                 stop_req > 0 ? std::min(100.0f, 100.0f * id(quiet_secs) / stop_req) : 0);
             id(cycle_time).publish_state(id(is_running) ? id(run_secs) / 60.0f : 0);
+            id(vib_swing).publish_state(sqrtf(r_var / rn));
+            id(vib_max1m).publish_state(r_max);
             id(cal_max_s).publish_state(id(cal_max));
             id(cal_avg_s).publish_state(id(cal_n) ? id(cal_sum) / id(cal_n) : 0);
             id(grav_x).publish_state(id(gx));
@@ -269,6 +393,56 @@ number:
     restore_value: true
     mode: box
 
+  # --- washer vs dryer ---
+  - platform: template
+    id: washer_level
+    name: "Washer level"
+    icon: mdi:washing-machine
+    unit_of_measurement: mg
+    min_value: 1
+    max_value: 1000
+    step: 1
+    initial_value: 18               # above dryer bleed (~10-15), below early wash bursts (~20-24)
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: washer_start_secs
+    name: "Washer start seconds"
+    icon: mdi:timer-play-outline
+    unit_of_measurement: s
+    min_value: 1
+    max_value: 600
+    step: 1
+    initial_value: 15               # washer-like seconds needed (leaky) to call it a wash
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: washer_timeout
+    name: "Washer timeout"
+    icon: mdi:timer-stop-outline
+    unit_of_measurement: min
+    min_value: 1
+    max_value: 60
+    step: 1
+    initial_value: 15               # longest mid-wash stretch with nothing above washer level
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: dryer_confirm
+    name: "Dryer confirm time"
+    icon: mdi:tumble-dryer
+    unit_of_measurement: min
+    min_value: 1
+    max_value: 30
+    step: 1
+    initial_value: 5                # steady dryer-level vibration needed to call it a dry
+    optimistic: true
+    restore_value: true
+    mode: box
+
 switch:
   - platform: template
     id: live_mode
@@ -291,6 +465,7 @@ button:
     on_press:
       - lambda: |-
           id(is_running) = false; id(quiet_secs) = 0; id(start_score) = 0;
+          id(w_on) = false; id(w_score) = 0; id(d_on) = false; id(d_score) = 0;
   - platform: restart
     name: "Restart"
 
@@ -303,6 +478,16 @@ binary_sensor:
     name: "Running"
     device_class: running
   - platform: template
+    id: wash_cycle
+    name: "Wash cycle"
+    device_class: running
+    icon: mdi:washing-machine
+  - platform: template
+    id: dry_cycle
+    name: "Dry cycle"
+    device_class: running
+    icon: mdi:tumble-dryer
+  - platform: template
     id: vibrating
     name: "Vibrating"
     device_class: vibration
@@ -312,6 +497,28 @@ text_sensor:
     id: state_text
     name: "State"
     icon: mdi:washing-machine
+    update_interval: never
+  # Estimated session times (back-dated, see top of file). HA's laundry log
+  # adds a row whenever an "ended" time changes.
+  - platform: template
+    id: wash_started
+    name: "Wash started"
+    device_class: timestamp
+    update_interval: never
+  - platform: template
+    id: wash_ended
+    name: "Wash ended"
+    device_class: timestamp
+    update_interval: never
+  - platform: template
+    id: dry_started
+    name: "Dry started"
+    device_class: timestamp
+    update_interval: never
+  - platform: template
+    id: dry_ended
+    name: "Dry ended"
+    device_class: timestamp
     update_interval: never
 
 sensor:
@@ -330,6 +537,22 @@ sensor:
     icon: mdi:vibrate
     state_class: measurement
     accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: vib_swing
+    name: "Vibration swing"
+    unit_of_measurement: mg
+    icon: mdi:sine-wave
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    id: vib_max1m
+    name: "Vibration 1-min max"
+    unit_of_measurement: mg
+    icon: mdi:chart-bell-curve-cumulative
+    state_class: measurement
+    accuracy_decimals: 1
     update_interval: never
   - platform: template
     id: quiet_time

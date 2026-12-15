@@ -109,6 +109,38 @@ All four values are `number` entities in HA, saved on the ESP, and take effect
 immediately. The defaults (start 40 mg, stop 15 mg, start delay 30 s, stop delay
 5 min) are **guesses** until you've measured your machine.
 
+## Washer vs dryer, and the laundry log
+
+The dryer touches the washer, so this one sensor feels both. *Running* above
+means "something is running". On top of that the firmware tries to say which:
+
+* **Wash cycle** turns on after enough seconds at or above *Washer level*
+  (default 18 mg). The washer is jagged and its early wash bursts reach about
+  20 to 24 mg, with spin far higher, while dryer bleed-through stays a steady 10
+  to 15 mg. It turns off after *Washer timeout* minutes with no washer-like
+  minute (3+ seconds above washer level in a minute), or after the normal stop
+  delay of full quiet. Its end time is back-dated to the last washer-like
+  second, which is the end of the final spin.
+* **Dry cycle** turns on after *Dryer confirm time* minutes of steady
+  vibration above the start threshold but below washer level, while no wash
+  is running. Its start is back-dated to when that vibration began, or to the
+  end of the wash if the dryer started straight after. If a "dry" turns jagged
+  within 20 minutes it was really the start of a wash, and it is taken back.
+* While both machines really run at once, this sensor can only see the washer.
+  The dryer's own sensor will fix that later.
+
+The ESP reports estimated times as `sensor.washer_wash_started`,
+`..._wash_ended`, `..._dry_started` and `..._dry_ended`. The HA package in
+`laundry-log.yaml` adds a row to `sensor.washer_sessions` or
+`sensor.dryer_sessions` (last 50, newest first) each time an end time
+changes. Those are trigger-based template sensors, which restore their
+attributes, so the log survives restarts. The dashboard shows them as two
+tables. *Vibration swing* (std dev of the per-second RMS over a minute) and
+*Vibration 1-min max* are there to help refine the split.
+
+This is a first pass from one afternoon of data. Expect to tune *Washer level*
+and *Washer timeout* once there are labelled runs.
+
 ## Tuning with the dashboard
 
 1. Add `washer_api_key`, `washer_ota_password`, `wifi_ssid` and `wifi_password`
