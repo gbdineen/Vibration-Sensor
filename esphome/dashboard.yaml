@@ -14,6 +14,103 @@ views:
     icon: mdi:washing-machine
     type: masonry
     cards:
+      # ---------------------------------------------------------- laundry log
+      # Needs laundry-log.yaml installed as an HA package. Times are estimates.
+      - type: grid
+        columns: 2
+        square: false
+        cards:
+          - type: tile
+            entity: binary_sensor.washer_wash_cycle
+            name: Washer
+          - type: tile
+            entity: binary_sensor.washer_dry_cycle
+            name: Dryer
+
+      - type: markdown
+        title: Washer sessions
+        content: |
+          {%- set rows = state_attr('sensor.washer_sessions', 'sessions') or [] %}
+          {%- set st = states('sensor.washer_wash_started') %}
+          {%- if is_state('binary_sensor.washer_wash_cycle', 'on') and as_timestamp(st, 0) > 0 %}
+          **Washing now**, since {{ as_timestamp(st) | timestamp_custom('%-I:%M %p') }} ({{ ((now().timestamp() - as_timestamp(st)) / 60) | int }} min)
+          {% endif %}
+          {%- if rows | count == 0 %}
+          No washes logged yet.
+          {%- else %}
+          {%- set ns = namespace(n=0, m=0) %}
+          {%- for r in rows if as_timestamp(r.end, 0) > now().timestamp() - 7 * 86400 %}
+          {%- set ns.n = ns.n + 1 %}{% set ns.m = ns.m + (r.min or 0) %}
+          {%- endfor %}
+          Last 7 days: **{{ ns.n }}** washes, {{ ns.m // 60 }}h {{ '%02d' | format(ns.m % 60) }}m in all
+
+          | Day | Start | End | Length |
+          |:--|:--|:--|--:|
+          {%- for r in rows[:15] %}
+          {%- set e = as_timestamp(r.end) %}
+          | {{ e | timestamp_custom('%a %b %-d') }} | {{ as_timestamp(r.start) | timestamp_custom('%-I:%M %p') if r.start else '?' }} | {{ e | timestamp_custom('%-I:%M %p') }} | {{ '?' if r.min is none else (r.min // 60) ~ 'h ' ~ ('%02d' | format(r.min % 60)) ~ 'm' }} |
+          {%- endfor %}
+          {%- endif %}
+
+      - type: markdown
+        title: Dryer sessions
+        content: |
+          {%- set rows = state_attr('sensor.dryer_sessions', 'sessions') or [] %}
+          {%- set st = states('sensor.washer_dry_started') %}
+          {%- if is_state('binary_sensor.washer_dry_cycle', 'on') and as_timestamp(st, 0) > 0 %}
+          **Drying now**, since {{ as_timestamp(st) | timestamp_custom('%-I:%M %p') }} ({{ ((now().timestamp() - as_timestamp(st)) / 60) | int }} min)
+          {% endif %}
+          {%- if rows | count == 0 %}
+          No dries logged yet.
+          {%- else %}
+          {%- set ns = namespace(n=0, m=0) %}
+          {%- for r in rows if as_timestamp(r.end, 0) > now().timestamp() - 7 * 86400 %}
+          {%- set ns.n = ns.n + 1 %}{% set ns.m = ns.m + (r.min or 0) %}
+          {%- endfor %}
+          Last 7 days: **{{ ns.n }}** dries, {{ ns.m // 60 }}h {{ '%02d' | format(ns.m % 60) }}m in all
+
+          | Day | Start | End | Length |
+          |:--|:--|:--|--:|
+          {%- for r in rows[:15] %}
+          {%- set e = as_timestamp(r.end) %}
+          | {{ e | timestamp_custom('%a %b %-d') }} | {{ as_timestamp(r.start) | timestamp_custom('%-I:%M %p') if r.start else '?' }} | {{ e | timestamp_custom('%-I:%M %p') }} | {{ '?' if r.min is none else (r.min // 60) ~ 'h ' ~ ('%02d' | format(r.min % 60)) ~ 'm' }} |
+          {%- endfor %}
+          {%- endif %}
+
+      - type: entities
+        title: Washer vs dryer tuning
+        entities:
+          - entity: number.washer_washer_level
+            name: Washer level (mg, dryer stays below)
+          - entity: number.washer_washer_start_seconds
+            name: Washer start (washer-like s)
+          - entity: number.washer_washer_timeout
+            name: Washer timeout (min with nothing washer-like)
+          - entity: number.washer_dryer_confirm_time
+            name: Dryer confirm (min of steady hum)
+          - type: divider
+          - entity: sensor.washer_vibration_swing
+            name: Swing (1-min std dev)
+          - entity: sensor.washer_vibration_1_min_max
+            name: 1-min max RMS
+          - entity: input_button.laundry_log_clear
+            name: Clear laundry log
+
+      - type: history-graph
+        title: Washer vs dryer signals (last 3 h)
+        hours_to_show: 3
+        entities:
+          - entity: sensor.washer_vibration_1_min_max
+            name: 1-min max
+          - entity: sensor.washer_vibration_swing
+            name: Swing
+          - entity: number.washer_washer_level
+            name: Washer level
+          - entity: binary_sensor.washer_wash_cycle
+            name: Wash cycle
+          - entity: binary_sensor.washer_dry_cycle
+            name: Dry cycle
+
       # ---------------------------------------------------------------- status
       - type: grid
         columns: 2
